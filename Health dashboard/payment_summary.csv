@@ -1,0 +1,4 @@
+"claim_status","payment_flag","total_claims","total_paid","total_allowed","total_billed"
+"APPROVED","N","7357","1.1940628391E8","1.2924261617E8","1.52051036E8"
+"DENIED","N","2472","3.935546268E7","4.257793531E7","5.005911E7"
+"PAID","Y","40171","6.4791038891E8","6.9961803277E8","8.23141439E8"

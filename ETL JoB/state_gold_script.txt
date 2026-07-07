@@ -1,0 +1,74 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from pyspark.sql.functions import (col,count,sum,avg,round)
+
+
+# Initialize Glue
+
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+
+sc = SparkContext()
+
+glueContext = GlueContext(sc)
+
+spark = glueContext.spark_session
+
+logger = glueContext.get_logger()
+
+job = Job(glueContext)
+
+job.init(args["JOB_NAME"], args)
+
+# Configuration
+
+
+BUCKET = "healthcare-claims-datalake-rahul-2026"
+
+SILVER = f"s3://{BUCKET}/silver"
+
+GOLD = f"s3://{BUCKET}/gold"
+
+
+# Read Silver Data
+
+logger.info("Reading Claims Enriched")
+
+claims = spark.read.parquet(f"{SILVER}/claims_enriched/")
+
+logger.info(f"Input Records : {claims.count()}")
+
+# Convert Numeric Columns
+
+claims = (claims
+       .withColumn("paid_amount",col("paid_amount").cast("double"))
+       .withColumn("allowed_amount",col("allowed_amount").cast("double"))
+       .withColumn("billed_amount",col("billed_amount").cast("double")))
+
+# Aggregate
+
+state_summary = ( claims.groupBy("state")
+             .agg(count("*").alias("total_claims"),
+             round(sum("paid_amount"),2).alias("total_paid"),
+             round(sum("allowed_amount"),2).alias("total_allowed"),
+             round(sum("billed_amount"),2).alias("total_billed"),
+             round(avg("paid_amount"),2).alias("average_paid")))
+
+logger.info(f"States : {state_summary.count()}")
+
+state_summary.show(20, False)
+
+# Write Gold Layer
+
+logger.info("Writing Gold Layer")
+
+(state_summary.coalesce(1).write.mode("overwrite")
+       .option("compression","snappy")
+       .parquet(f"{GOLD}/claims_by_state/"))
+
+logger.info("Gold Claims by State Completed")
+
+job.commit()

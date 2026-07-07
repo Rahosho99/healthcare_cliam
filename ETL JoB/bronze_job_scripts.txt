@@ -1,0 +1,99 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+
+# -------------------------------------------------------
+# Initialize Glue
+# -------------------------------------------------------
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+
+job = Job(glueContext)
+job.init(args['JOB_NAME'], args)
+
+logger = glueContext.get_logger()
+
+# -------------------------------------------------------
+# Configuration
+# -------------------------------------------------------
+
+GLUE_CONNECTION = "healthcare-rds-connection"
+
+S3_BUCKET = "healthcare-claims-datalake-rahul-2026"
+
+DATABASE = "healthcare_db"
+
+TABLES = [
+    "provider_master",
+    "member_eligibility",
+    "diagnosis_lookup",
+    "medical_claims",
+    "medical_claims_updates"
+]
+
+# -------------------------------------------------------
+# Generic Function
+# -------------------------------------------------------
+
+def load_table(table_name):
+
+    try:
+
+        logger.info("=" * 70)
+        logger.info(f"Reading table : {table_name}")
+
+        # Read MySQL table using Glue Connection
+        dyf = glueContext.create_dynamic_frame.from_options(
+            connection_type="mysql",
+            connection_options={
+                "useConnectionProperties": "true",
+                "connectionName": GLUE_CONNECTION,
+                "dbtable": table_name
+            }
+        )
+
+        df = dyf.toDF()
+
+        record_count = df.count()
+
+        logger.info(f"Records Read : {record_count}")
+
+        output_path = f"s3://{S3_BUCKET}/bronze/{table_name}/"
+
+        logger.info(f"Writing Bronze Layer : {output_path}")
+
+        (
+            df.repartition(1)
+              .write
+              .mode("overwrite")
+              .option("compression", "snappy")
+              .parquet(output_path)
+        )
+
+        logger.info(f"{table_name} loaded successfully")
+
+    except Exception as e:
+
+        logger.error(f"Failed loading {table_name}")
+
+        logger.error(str(e))
+
+# -------------------------------------------------------
+# Main
+# -------------------------------------------------------
+
+logger.info("Healthcare Bronze ETL Started")
+
+for table in TABLES:
+
+    load_table(table)
+
+logger.info("Healthcare Bronze ETL Completed")
+
+job.commit()

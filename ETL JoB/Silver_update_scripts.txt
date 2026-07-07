@@ -1,0 +1,125 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from pyspark.sql.functions import (col,year,row_number)
+
+from pyspark.sql.window import Window
+
+
+# Initialize Glue
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+
+sc = SparkContext()
+
+glueContext = GlueContext(sc)
+
+spark = glueContext.spark_session
+
+logger = glueContext.get_logger()
+
+job = Job(glueContext)
+
+job.init(args['JOB_NAME'], args)
+
+
+# Configuration
+
+BUCKET = "healthcare-claims-datalake-rahul-2026"
+
+BRONZE_PATH = f"s3://{BUCKET}/bronze"
+
+SILVER_PATH = f"s3://{BUCKET}/silver"
+
+REJECT_PATH = f"{SILVER_PATH}/rejects"
+
+TABLE_NAME = "medical_claims"
+
+# Read Bronze
+
+
+logger.info("Reading Bronze Medical Claims")
+
+claims = spark.read.parquet(f"{BRONZE_PATH}/{TABLE_NAME}/")
+
+logger.info(f"Rows Read : {claims.count()}")
+
+
+# Schema Validation
+
+required_columns = [
+
+    "claim_id",
+    "member_id",
+    "provider_id",
+    "service_date",
+    "last_updated_timestamp"
+
+]
+
+missing = [
+
+    c for c in required_columns
+
+    if c not in claims.columns
+
+]
+
+if missing:
+
+    raise Exception(
+        f"Missing Columns : {missing}")
+
+
+# Mandatory Column Validation
+
+
+valid_claims = claims
+
+for c in [
+
+    "claim_id",
+
+    "member_id",
+
+    "provider_id"
+
+]:
+
+    valid_claims = valid_claims.filter(col(c).isNotNull())
+
+rejects = claims.filter(col("claim_id").isNull()| col("member_id").isNull()| col("provider_id").isNull())
+
+logger.info(f"Reject Records : {rejects.count()}")
+
+# Remove Duplicate Claims
+
+window_spec = Window.partitionBy("claim_id").orderBy(col("last_updated_timestamp").desc())
+
+silver = (valid_claims.withColumn("row_num",row_number().over(window_spec)).filter(col("row_num") == 1).drop("row_num"))
+
+logger.info( f"Rows After Deduplication : {silver.count()}")
+
+
+# Add Partition Column
+
+
+silver = silver.withColumn("service_year",year(col("service_date")))
+
+# Write Reject Records
+
+logger.info("Writing Reject Records")
+
+(rejects.write.mode("overwrite").parquet(REJECT_PATH))
+
+# Write Silver Layer
+logger.info("Writing Silver Layer")
+
+(silver.repartition("service_year").write.mode("overwrite").partitionBy("service_year")
+.option("compression", "snappy").parquet(f"{SILVER_PATH}/medical_claims/"))
+
+logger.info("Silver Layer Completed Successfully")
+
+job.commit()

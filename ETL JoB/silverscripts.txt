@@ -1,0 +1,136 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from pyspark.sql.functions import (broadcast,year,when, current_date, to_date, col)
+
+# Initialize Glue
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+logger = glueContext.get_logger()
+job = Job(glueContext)
+job.init(args["JOB_NAME"], args)
+
+# Configuration
+
+BUCKET = "healthcare-claims-datalake-rahul-2026"
+
+BRONZE = f"s3://{BUCKET}/bronze"
+
+SILVER = f"s3://{BUCKET}/silver"
+
+# Read Data
+
+logger.info("Reading Silver Medical Claims")
+
+claims = spark.read.parquet(f"{SILVER}/medical_claims/")
+
+logger.info("Reading Provider Master")
+
+provider = spark.read.parquet(f"{BRONZE}/provider_master/")
+
+logger.info("Reading Member Eligibility")
+
+member = spark.read.parquet(f"{BRONZE}/member_eligibility_parquet/")
+
+member.printSchema()
+
+print(member.columns)
+logger.info("Reading Diagnosis Lookup")
+
+diagnosis = spark.read.parquet(f"{BRONZE}/diagnosis_lookup/")
+
+logger.info(f"Claims : {claims.count()}")
+logger.info(f"Provider : {provider.count()}")
+logger.info(f"Member : {member.count()}")
+logger.info(f"Diagnosis : {diagnosis.count()}")
+
+# Provider Join
+
+provider = provider.select(
+    "provider_id",
+    "provider_name",
+    "provider_specialty",
+    "hospital_name",
+    "city",
+    "state"
+)
+
+claims = claims.join(
+    broadcast(provider),
+    on="provider_id",
+    how="left"
+)
+
+# -------------------------------------------------------
+# Member Join
+# -------------------------------------------------------
+
+member = member.select(
+     "member_id",
+    "first_name",
+    "last_name",
+    "gender",
+    "plan_name",
+    "coverage_start",
+    "coverage_end",
+    "phone",
+    "email"
+    
+)
+member = member.withColumn("coverage_start",when(col("coverage_start") == "0000-00-00",None).otherwise(to_date(col("coverage_start")))
+)
+
+member = member.withColumn("coverage_end",when(col("coverage_end") == "0000-00-00", None
+    ).otherwise(to_date(col("coverage_end"))))
+member = member.withColumn("member_status",when(col("coverage_end").isNull(),"ACTIVE")
+         .when(col("coverage_end") >= current_date(),"ACTIVE").otherwise("INACTIVE"))
+
+claims = claims.join(
+    broadcast(member),
+    on="member_id",
+    how="left"
+)
+
+# -------------------------------------------------------
+# Diagnosis Join
+# -------------------------------------------------------
+
+diagnosis = diagnosis.select(
+    "diagnosis_code",
+    "diagnosis_description",
+    "diagnosis_category"
+)
+
+claims = claims.join(
+    broadcast(diagnosis),
+    on="diagnosis_code",
+    how="left"
+)
+# Partition Column
+
+claims = claims.withColumn(
+    "service_date",
+    when(col("service_date") == "0000-00-00",None).otherwise(to_date(col("service_date")))
+)
+logger.info(f"Final Records : {claims.count()}")
+claims.printSchema()
+
+claims.show(5, False)
+# Write Silver
+
+logger.info("Writing Enriched Silver")
+
+(claims.repartition("service_year")
+     .write
+     .mode("overwrite")
+     .partitionBy("service_year")
+     .option("compression","snappy")
+     .parquet( f"{SILVER}/claims_enriched/"))
+
+logger.info("Silver Enrichment Completed")
+
+job.commit()

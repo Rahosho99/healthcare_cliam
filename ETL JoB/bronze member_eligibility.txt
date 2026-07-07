@@ -1,0 +1,58 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+
+# -------------------------------------------------------
+# Initialize Glue
+# -------------------------------------------------------
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+
+job = Job(glueContext)
+job.init(args['JOB_NAME'], args)
+
+logger = glueContext.get_logger()
+
+# -------------------------------------------------------
+# Configuration
+# -------------------------------------------------------
+
+
+INPUT_PATH = "s3://healthcare-claims-datalake-rahul-2026/bronze/member_eligibility/member_eligibility.csv"
+
+OUTPUT_PATH = "s3://healthcare-claims-datalake-rahul-2026/bronze/member_eligibility_parquet/"
+
+# ------------------------------------
+# Read CSV
+# ------------------------------------
+
+df = (
+    spark.read
+         .option("header", "true")
+         .option("inferSchema", "true")
+         .csv(INPUT_PATH)
+)
+
+print("Rows:", df.count())
+
+# ------------------------------------
+# Write Parquet
+# ------------------------------------
+
+(
+    df.repartition(1)
+      .write
+      .mode("overwrite")
+      .option("compression", "snappy")
+      .parquet(OUTPUT_PATH)
+)
+
+print("CSV converted to Parquet successfully.")
+
+job.commit()

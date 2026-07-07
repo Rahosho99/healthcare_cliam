@@ -1,0 +1,90 @@
+import sys
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from pyspark.sql.functions import (col, row_number, coalesce,year,to_date)
+from pyspark.sql.window import Window
+
+# Initialize Glue
+args = getResolvedOptions(sys.argv, ['JOB_NAME'])
+
+sc = SparkContext()
+glueContext = GlueContext(sc)
+spark = glueContext.spark_session
+logger = glueContext.get_logger()
+job = Job(glueContext)
+job.init(args["JOB_NAME"], args)
+
+# Configuration
+
+BUCKET = "healthcare-claims-datalake-rahul-2026"
+
+BRONZE = f"s3://{BUCKET}/bronze"
+
+SILVER = f"s3://{BUCKET}/silver"
+
+# Read Data
+
+logger.info("Reading Silver Medical Claims")
+
+claims = spark.read.parquet(f"{SILVER}/medical_claims/")
+
+logger.info("Reading Bronze Updates")
+
+updates = spark.read.parquet(f"{BRONZE}/medical_claims_updates/")
+
+logger.info(f"Claims Count  : {claims.count()}")
+logger.info(f"Updates Count : {updates.count()}")
+
+# Deduplicate Updates
+window = (Window.partitionBy("claim_id").orderBy(col("last_updated_timestamp").desc()))
+
+updates = (updates.withColumn("rn", row_number().over(window)).filter(col("rn") == 1).drop("rn"))
+
+logger.info(f"Latest Updates : {updates.count()}")
+
+# Merge Existing + Updates
+base = claims.alias("b")
+
+upd = updates.alias("u")
+
+merged = (base.join(upd,["claim_id"],"fullouter")
+         .select(
+        col("claim_id"),
+        coalesce(col("u.member_id"), col("b.member_id")).alias("member_id"),
+        coalesce(col("u.provider_id"), col("b.provider_id")).alias("provider_id"),
+        coalesce(col("u.diagnosis_code"), col("b.diagnosis_code")).alias("diagnosis_code"),
+        coalesce(col("u.procedure_code"), col("b.procedure_code")).alias("procedure_code"),
+        coalesce(col("u.service_date"), col("b.service_date")).alias("service_date"),
+        coalesce(col("u.admission_date"), col("b.admission_date")).alias("admission_date"),
+        coalesce(col("u.discharge_date"), col("b.discharge_date")).alias("discharge_date"),
+        coalesce(col("u.billed_amount"), col("b.billed_amount")).alias("billed_amount"),
+        coalesce(col("u.allowed_amount"), col("b.allowed_amount")).alias("allowed_amount"),
+        coalesce(col("u.paid_amount"), col("b.paid_amount")).alias("paid_amount"),
+        coalesce(col("u.payment_flag"), col("b.payment_flag")).alias("payment_flag"),
+        coalesce(col("u.claim_status"), col("b.claim_status")).alias("claim_status"),
+        coalesce(col("u.last_updated_timestamp"),col("b.last_updated_timestamp")).alias("last_updated_timestamp")))
+logger.info(f"Merged Count : {merged.count()}")
+
+# Convert Dates
+
+merged = (merged.withColumn("service_date",to_date(col("service_date"), "yyyy-MM-dd"))
+    .withColumn("admission_date",to_date(col("admission_date"), "yyyy-MM-dd"))
+    .withColumn("discharge_date",to_date(col("discharge_date"), "yyyy-MM-dd")))
+
+# Add Partition Column
+
+merged = merged.withColumn( "service_year",year(col("service_date")))
+
+# Write Silver Layer
+
+logger.info("Writing Updated Silver Layer")
+
+(merged.repartition("service_year").write.mode("overwrite").partitionBy("service_year")
+    .option("compression", "snappy")
+    .parquet(f"{SILVER}/medical_claims/"))
+
+logger.info("CDC Merge Completed Successfully")
+
+job.commit()
