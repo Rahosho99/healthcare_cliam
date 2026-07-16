@@ -1,0 +1,102 @@
+import sys 
+from awsglue.context import GlueContext 
+from awsglue.job import Job
+import logging
+from awsglue.utils import getResolvedOptions 
+from pyspark.context import SparkContext 
+from pyspark.sql.functions import ( col, year, row_number, coalesce ) 
+from pyspark.sql.window import Window
+
+# Initialize Glue
+
+args = getResolvedOptions(sys.argv, ['JOB_NAME']) 
+sc = SparkContext() 
+glueContext = GlueContext(sc) 
+spark = glueContext.spark_session 
+logger = glueContext.get_logger() 
+job = Job(glueContext) 
+job.init(args["JOB_NAME"], args)
+
+# Configuration
+
+BUCKET = "healthcare-claims-datalake-rahul-2026" 
+BRONZE = f"s3://{BUCKET}/bronze" 
+SILVER = f"s3://{BUCKET}/silver" 
+REJECT = f"s3://{BUCKET}/silver/rejects"
+
+# Read Bronze Tables
+logger.info("Reading Bronze Layer...") 
+claims = spark.read.parquet( f"{BRONZE}/medical_claims/" ) 
+updates = spark.read.parquet( f"{BRONZE}/medical_claims_updates/" ) 
+logger.info(f"Medical Claims : {claims.count()}") 
+logger.info(f"Updates : {updates.count()}")
+
+# Mandatory Field Validation
+mandatory_columns = [ "claim_id", "member_id", "provider_id" ] 
+valid_claims = claims 
+for c in mandatory_columns:
+    valid_claims = valid_claims.filter(col(c).isNotNull())
+
+rejects = claims.subtract(valid_claims)
+
+logger.info(f"Rejected Rows : {rejects.count()}")
+    
+# Remove Duplicate Claims
+window_spec = Window.partitionBy( "claim_id" ).orderBy(col("last_updated_timestamp").desc() )
+deduplicated = (valid_claims.withColumn( "rn", row_number().over(window_spec)).filter(col("rn") == 1).drop("rn") )
+logger.info( f"After Deduplication : {deduplicated.count()}")
+
+# Merge CDC Updates
+base = deduplicated.alias("b") 
+upd = updates.alias("u") 
+silver = (
+    base.join(upd, "claim_id", "left")
+    .select(
+        base.claim_id,
+        base.member_id,
+        base.provider_id,
+        base.diagnosis_code,
+        base.procedure_code,
+        base.service_date,
+        base.admission_date,
+        base.discharge_date,
+        base.billed_amount,
+        base.allowed_amount,
+        coalesce(upd.paid_amount, base.paid_amount).alias("paid_amount"),
+        base.adjudication_flag,
+        coalesce(upd.payment_flag, base.payment_flag).alias("payment_flag"),
+        coalesce(upd.claim_status, base.claim_status).alias("claim_status"),
+        base.source_system,
+        base.claim_received_date,
+        coalesce(
+            upd.last_updated_timestamp,
+            base.last_updated_timestamp
+        ).alias("last_updated_timestamp")
+    )
+)
+logger.info( f"After CDC Merge : {silver.count()}" )
+
+# Add Partition Column
+silver = silver.withColumn( "service_year", year("service_date") )
+
+# Write Reject Records
+(
+    rejects.write
+        .mode("overwrite")
+        .parquet(REJECT)
+)
+
+# Write Silver Layer
+logger.info("Writing Silver Layer")
+
+(
+    silver.write
+        .mode("overwrite")
+        .partitionBy("service_year")
+        .option("compression", "snappy")
+        .parquet(f"{SILVER}/medical_claims/")
+)
+logger.info("Silver Layer Completed")
+
+job.commit()
+
